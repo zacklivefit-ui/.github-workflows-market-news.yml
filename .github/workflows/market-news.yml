@@ -11,102 +11,142 @@ concurrency:
 jobs:
   news:
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - name: Check public feeds and post new headlines
+      - uses: actions/checkout@v6
+      - name: Check mainstream financial news and post headlines
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
         run: |
           python3 - <<'PY'
-          import hashlib, json, os, time
+          import hashlib, json, os, re, time
+          from datetime import datetime, timezone, timedelta
+          from email.utils import parsedate_to_datetime
           from pathlib import Path
+          from urllib.parse import urlencode, urlsplit
           from urllib.request import Request, urlopen
           from urllib.error import HTTPError, URLError
           import xml.etree.ElementTree as ET
 
-          feeds = {
-              'Federal Reserve': 'https://www.federalreserve.gov/feeds/press_all.xml',
-              'Bureau of Labor Statistics': 'https://www.bls.gov/feed/bls_latest.rss',
-              'SEC': 'https://www.sec.gov/news/pressreleases.rss',
+          # Google News indexes these publishers; coverage varies by query.
+          topics = {
+              'US markets': '("stock market" OR "Wall Street" OR Nasdaq OR "S&P 500") when:1d',
+              'Yahoo Finance': 'site:finance.yahoo.com (stocks OR markets OR earnings) when:1d',
+              'Major financial outlets': '(site:cnbc.com OR site:reuters.com OR site:bloomberg.com OR site:marketwatch.com OR site:barrons.com OR site:wsj.com) (stocks OR markets OR earnings OR "Federal Reserve") when:1d',
           }
-          webhook = os.environ['DISCORD_WEBHOOK']
+          MAX_POSTS = 6
+          FIRST_RUN_POSTS = 3
+          webhook = os.environ.get('DISCORD_WEBHOOK', '').strip()
           if not webhook:
               raise SystemExit('Missing DISCORD_WEBHOOK repository secret.')
-          state = Path('market-news-state.json')
+          target = urlsplit(webhook)
+          if target.scheme != 'https' or target.netloc not in ('discord.com', 'discordapp.com') or not target.path.startswith('/api/webhooks/'):
+              raise SystemExit('DISCORD_WEBHOOK is not a valid Discord webhook URL.')
+          state = Path('market-news-v2-state.json')
           seen = json.loads(state.read_text()) if state.exists() else {}
+          now = datetime.now(timezone.utc)
+          cutoff = now - timedelta(hours=24)
           def save():
               state.write_text(json.dumps(seen, indent=2, sort_keys=True) + '\n')
-          def post(source, title, link):
+          def key_for(title, publisher):
+              clean = re.sub(r'\W+', ' ', title.casefold()).strip()
+              return hashlib.sha256((publisher.casefold() + '\n' + clean).encode()).hexdigest()
+          def post(item):
               payload = {'username': 'Market Intelligence',
-                         'embeds': [{'title': title[:256], 'url': link,
-                                     'color': 3447003, 'footer': {'text': source}}],
+                         'embeds': [{'title': item['title'][:256], 'url': item['link'],
+                                     'color': 3447003,
+                                     'footer': {'text': item['publisher'][:200] + ' | via Google News'},
+                                     'timestamp': item['published'].isoformat()}],
                          'allowed_mentions': {'parse': []}}
-              req = Request(webhook, data=json.dumps(payload).encode(),
-                            headers={'Content-Type': 'application/json',
-                                     'User-Agent': 'MarketIntelligence/1.0'})
+              request = Request(webhook, data=json.dumps(payload).encode(),
+                                headers={'Content-Type': 'application/json',
+                                         'User-Agent': 'MarketIntelligence/2.0'})
               for attempt in range(3):
                   try:
-                      with urlopen(req, timeout=15) as response:
+                      with urlopen(request, timeout=15):
                           return
-                  except HTTPError as e:
-                      if e.code == 429 and attempt < 2:
-                          time.sleep(min(15, float(json.loads(e.read()).get('retry_after', 2))))
+                  except HTTPError as exc:
+                      if exc.code == 429 and attempt < 2:
+                          try:
+                              delay = float(json.loads(exc.read()).get('retry_after', 2))
+                          except Exception:
+                              delay = 2
+                          time.sleep(max(1, min(15, delay)))
                       else:
-                          raise RuntimeError(f'Discord HTTP {e.code}') from None
-                  except URLError:
-                      raise RuntimeError('Discord network error') from None
-          errors = 0
-          for source, url in feeds.items():
+                          raise RuntimeError(f'Discord HTTP {exc.code}: check webhook and channel permissions.') from None
+                  except (URLError, TimeoutError):
+                      raise RuntimeError('Discord network error; check webhook and retry.') from None
+
+          collected = {}
+          successful = 0
+          for name, query in topics.items():
+              url = 'https://news.google.com/rss/search?' + urlencode({'q': query, 'hl': 'en-US', 'gl': 'US', 'ceid': 'US:en'})
               try:
-                  req = Request(url, headers={'User-Agent': 'Market Intelligence RSS reader (GitHub Actions)'})
+                  req = Request(url, headers={'User-Agent': 'MarketIntelligence/2.0 RSS reader'})
                   with urlopen(req, timeout=15) as response:
                       root = ET.fromstring(response.read())
-                  items = []
-                  for node in root.findall('.//item') + root.findall('.//{http://www.w3.org/2005/Atom}entry'):
-                      title = node.findtext('title') or node.findtext('{http://www.w3.org/2005/Atom}title')
-                      link = node.findtext('link')
-                      if not link:
-                          element = node.find('{http://www.w3.org/2005/Atom}link')
-                          link = element.get('href') if element is not None else None
-                      if not title or not link or not link.startswith(('https://', 'http://')):
+                  if root.find('channel') is None:
+                      raise ValueError('RSS channel missing')
+                  count = 0
+                  for node in root.findall('./channel/item'):
+                      title = (node.findtext('title') or '').strip()
+                      publisher = (node.findtext('source') or 'Unknown publisher').strip()
+                      link = (node.findtext('link') or '').strip()
+                      if not title or not link.startswith('https://'):
                           continue
-                      stamp = node.findtext('pubDate') or node.findtext('{http://www.w3.org/2005/Atom}updated') or ''
-                      key = hashlib.sha256((title + '\n' + link + '\n' + stamp).encode()).hexdigest()
-                      items.append((key, title, link))
-                  if not items:
-                      raise ValueError('No valid feed items')
-                  if source not in seen:
-                      # First successful check: post only the newest headline.
-                      key, title, link = items[0]
-                      post(source, title, link)
-                      seen[source] = [item[0] for item in items]
-                      save()
-                  else:
-                      known = set(seen[source])
-                      for key, title, link in reversed(items):
-                          if key not in known:
-                              post(source, title, link)
-                              known.add(key)
-                              seen[source].append(key)
-                              save()
-                              time.sleep(0.6)
-                      seen[source] = list(dict.fromkeys(seen[source]))[-2000:]
-                      save()
-                  print(f'{source}: checked successfully')
-              except Exception as e:
-                  errors += 1
-                  print(f'{source}: failed ({type(e).__name__})')
-          if errors:
-              raise SystemExit(f'{errors} feed(s) failed; see source logs.')
+                      if title.endswith(' - ' + publisher):
+                          title = title[:-len(' - ' + publisher)].strip()
+                      try:
+                          published = parsedate_to_datetime(node.findtext('pubDate') or '')
+                          if published.tzinfo is None:
+                              published = published.replace(tzinfo=timezone.utc)
+                          published = published.astimezone(timezone.utc)
+                      except (ValueError, TypeError, OverflowError):
+                          continue
+                      if not (cutoff <= published <= now + timedelta(minutes=10)):
+                          continue
+                      key = key_for(title, publisher)
+                      collected[key] = {'title': title, 'publisher': publisher, 'link': link,
+                                        'published': published}
+                      count += 1
+                  successful += 1
+                  print(f'{name}: {count} recent articles found', flush=True)
+              except HTTPError as exc:
+                  print(f'::warning::{name}: RSS HTTP {exc.code}', flush=True)
+              except (URLError, TimeoutError, ET.ParseError, ValueError) as exc:
+                  print(f'::warning::{name}: RSS error {type(exc).__name__}', flush=True)
+          if not successful:
+              raise SystemExit('All news feeds failed. See RSS warnings above.')
+          if not collected:
+              print('Feeds responded but no recent dated articles were found.')
+              raise SystemExit(0)
+          initial = not state.exists()
+          # Keep history for seven days; overlapping searches share a dedup key.
+          seen = {key: stamp for key, stamp in seen.items()
+                  if stamp >= (now - timedelta(days=7)).timestamp()}
+          pending = [(key, item) for key, item in collected.items() if key not in seen]
+          pending.sort(key=lambda pair: pair[1]['published'], reverse=True)
+          selected = pending[:FIRST_RUN_POSTS if initial else MAX_POSTS]
+          for key, item in reversed(selected):
+              post(item)
+              seen[key] = now.timestamp()
+              save()
+              print('Posted headline from ' + item['publisher'], flush=True)
+              time.sleep(0.7)
+          if initial:
+              # Do not flood the channel with the initial backlog.
+              for key in collected:
+                  seen.setdefault(key, now.timestamp())
+          save()
+          print(f'Finished: {len(selected)} new headlines posted. {successful}/{len(topics)} feeds responded.', flush=True)
           PY
       - name: Save posted headline history
         if: always()
         run: |
-          if [ -f market-news-state.json ]; then
+          if [ -f market-news-v2-state.json ]; then
             git config user.name 'github-actions[bot]'
             git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-            git add market-news-state.json
+            git add market-news-v2-state.json
             if ! git diff --cached --quiet; then
               git commit -m 'Update market news history'
               git push
