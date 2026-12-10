@@ -1,0 +1,155 @@
+name: Stock Watchlist
+on:
+  workflow_dispatch:
+    inputs:
+      demo:
+        description: 'Send a clearly labeled sample update (no market data key needed)'
+        type: boolean
+        default: true
+  schedule:
+    - cron: '5,35 13-21 * * 1-5'
+permissions: {}
+concurrency:
+  group: stock-watchlist
+  cancel-in-progress: false
+jobs:
+  watchlist:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Send watchlist update
+        env:
+          WATCHLIST_WEBHOOK: ${{ secrets.WATCHLIST_WEBHOOK }}
+          ALPACA_KEY_ID: ${{ secrets.ALPACA_KEY_ID }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+          MARKET_DATA_APPROVED: ${{ vars.MARKET_DATA_APPROVED }}
+          WATCHLIST_SYMBOLS: ${{ vars.WATCHLIST_SYMBOLS }}
+          DEMO: ${{ github.event_name == 'workflow_dispatch' && inputs.demo == true }}
+        run: |
+          python3 - <<'PYTHON'
+          import json, math, os, re
+          from datetime import datetime, time, timedelta
+          from zoneinfo import ZoneInfo
+          from urllib.request import Request, urlopen
+          from urllib.parse import urlencode
+          from urllib.error import HTTPError, URLError
+
+          NY = ZoneInfo('America/New_York')
+          CT = ZoneInfo('America/Chicago')
+          MARKET = ['SPY', 'QQQ', 'DIA']
+          DEFAULT_STOCKS = 'SOFI,F,RIVN,PLTR,NVDA,INTC,TSLA,AAPL,MSFT,AMD,AMZN,GOOGL,META'
+
+
+          def request_json(url, headers=None, data=None):
+              try:
+                  with urlopen(Request(url, headers=headers or {}, data=data), timeout=20) as response:
+                      body = response.read()
+                      return json.loads(body) if body else None
+              except HTTPError as exc:
+                  raise SystemExit(f'HTTP {exc.code} from service; check credentials or permissions.') from None
+              except (URLError, TimeoutError):
+                  raise SystemExit('Network request failed; retry later.') from None
+
+
+          def parse_time(s):
+              return datetime.fromisoformat(s.replace('Z', '+00:00')).astimezone(NY)
+
+
+          def price_group(price):
+              return 0 if price < 25 else 1 if price < 150 else 2
+
+
+          def get_symbols():
+              raw = os.getenv('WATCHLIST_SYMBOLS') or DEFAULT_STOCKS
+              stocks = list(dict.fromkeys(s.strip().upper() for s in raw.split(',') if s.strip()))
+              if any(not re.fullmatch(r'[A-Z][A-Z0-9.-]{0,9}', s) for s in stocks):
+                  raise SystemExit('WATCHLIST_SYMBOLS must contain comma-separated ticker symbols.')
+              stocks = [s for s in stocks if s not in MARKET]
+              if not stocks or len(stocks) > 24:
+                  raise SystemExit('Choose 1 to 24 stock tickers for this single-message watchlist.')
+              return stocks
+
+
+          def format_message(rows, stocks, now, demo=False):
+              def line(symbol):
+                  if symbol not in rows:
+                      return f'**{symbol}** — unavailable'
+                  p, change, stale = rows[symbol]
+                  icon = '▲' if change > 0 else '▼' if change < 0 else '•'
+                  return f'**{symbol}**  ${p:,.2f}  {icon} {change:+.2f}%' + (' (stale)' if stale else '')
+              def field(name, lines):
+                  return {'name': name, 'value': '\n'.join(lines) or 'None in this category.', 'inline': False}
+              fields = [field('📊 Overall market — ETF proxies', [line(s) for s in MARKET])]
+              for i, label in enumerate(['🟢 LOW COST — Under $25', '🟡 MEDIUM COST — $25 to under $150', '🔴 HIGH COST — $150 and up']):
+                  symbols = sorted((s for s in stocks if s in rows and price_group(rows[s][0]) == i), key=lambda s: rows[s][1], reverse=True)
+                  fields.append(field(label, [line(s) for s in symbols]))
+              movers = sorted((s for s in stocks if s in rows and not rows[s][2] and abs(rows[s][1]) >= 3), key=lambda s: abs(rows[s][1]), reverse=True)
+              fields.append(field('🚨 Significant daily moves (3%+)', [line(s) + (' 🚨 5%+' if abs(rows[s][1]) >= 5 else '') for s in movers]))
+              missing = [s for s in stocks if s not in rows]
+              if missing:
+                  fields.append(field('No valid current-session quote', [', '.join(missing)]))
+              for f in fields:
+                  if len(f['value']) > 1024:
+                      raise SystemExit('Watchlist field too long; reduce ticker count.')
+              return {'username': 'Stock Watchlist', 'allowed_mentions': {'parse': []}, 'embeds': [{
+                  'title': '🧪 DEMO — Fictional prices' if demo else '📊 Stock Watchlist — Market Update',
+                  'description': 'Sample data only. Not actual quotes.' if demo else f"Checked {now.astimezone(CT):%b %d, %Y %I:%M %p %Z}. Latest eligible IEX trade vs prior IEX daily bar close. IEX is one exchange, not consolidated US prices. Stale = over 30 minutes old.",
+                  'color': 5793266, 'fields': fields,
+                  'footer': {'text': 'TEST ONLY • No live market data' if demo else 'Data: Alpaca / IEX • Informational only • Prices may differ from other venues'}
+              }]}
+
+
+          def main():
+              demo = os.getenv('DEMO') == 'true'
+              webhook = os.getenv('WATCHLIST_WEBHOOK', '')
+              if not re.fullmatch(r'https://(?:discord\.com|discordapp\.com)/api/webhooks/\d+/[A-Za-z0-9_.-]+', webhook):
+                  raise SystemExit('Missing or invalid WATCHLIST_WEBHOOK repository secret.')
+              now = datetime.now(NY)
+              if demo:
+                  rows = {'SPY': (605.12, .82, False), 'QQQ': (515.42, 1.24, False), 'DIA': (440.23, -.32, False), 'SOFI': (18.32, 5.21, False), 'F': (11.52, -1.34, False), 'RIVN': (15.42, 3.82, False), 'PLTR': (82.14, -2.31, False), 'NVDA': (145.82, 3.42, False), 'INTC': (34.12, 2.14, False), 'TSLA': (342.19, -3.12, False), 'AAPL': (248.32, 1.82, False), 'MSFT': (435.62, .74, False)}
+                  stocks = [s for s in rows if s not in MARKET]
+              else:
+                  if os.getenv('MARKET_DATA_APPROVED', '').lower() != 'true':
+                      print('Live posting disabled. Obtain data-sharing permission before enabling.')
+                      return
+                  key, secret = os.getenv('ALPACA_KEY_ID'), os.getenv('ALPACA_SECRET_KEY')
+                  if not key or not secret:
+                      raise SystemExit('Missing Alpaca API credentials.')
+                  headers = {'APCA-API-KEY-ID': key, 'APCA-API-SECRET-KEY': secret, 'Accept': 'application/json'}
+                  date = now.date().isoformat()
+                  cal = request_json('https://paper-api.alpaca.markets/v2/calendar?' + urlencode({'start': date, 'end': date}), headers)
+                  if not cal:
+                      print('Market holiday or weekend; no post.')
+                      return
+                  opening = datetime.combine(now.date(), time.fromisoformat(cal[0]['open']), NY)
+                  closing = datetime.combine(now.date(), time.fromisoformat(cal[0]['close']), NY)
+                  if not opening <= now < closing:
+                      print('Outside regular market session; no post.')
+                      return
+                  stocks = get_symbols()
+                  symbols = MARKET + stocks
+                  snapshots = request_json('https://data.alpaca.markets/v2/stocks/snapshots?' + urlencode({'symbols': ','.join(symbols), 'feed': 'iex'}), headers)
+                  rows = {}
+                  for s in symbols:
+                      try:
+                          snap = snapshots[s]
+                          trade, prev = snap['latestTrade'], snap['prevDailyBar']
+                          t = parse_time(trade['t'])
+                          p, pc = float(trade['p']), float(prev['c'])
+                          if not (opening <= t <= now + timedelta(seconds=5) and t < closing and parse_time(prev['t']).date() < now.date() and math.isfinite(p) and math.isfinite(pc) and p > 0 and pc > 0):
+                              continue
+                          change = 100 * (p / pc - 1)
+                          if math.isfinite(change):
+                              rows[s] = (p, change, now - t > timedelta(minutes=30))
+                      except (KeyError, TypeError, ValueError, AttributeError):
+                          continue
+                  if not rows:
+                      raise SystemExit('No valid current-session data; no Discord message sent.')
+              payload = format_message(rows, stocks, now, demo)
+              request_json(webhook, {'Content-Type': 'application/json', 'User-Agent': 'StockWatchlist/1.0'}, json.dumps(payload).encode())
+              print('Discord update sent successfully.')
+
+
+          if __name__ == '__main__':
+              main()
+          PYTHON
